@@ -10,6 +10,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+import numpy as np
 import trimesh
 from PIL import Image
 
@@ -172,6 +173,18 @@ def generate_vecshape_coarse_mesh(
 
     inf_s = round(time.perf_counter() - t_inf0, 3)
     mesh = trimesh.Trimesh(vertices=shape.vertices, faces=shape.faces, process=False)
+    # VecShape marching cubes frequently outputs inverted (inward-facing) winding; fix via signed volume / normals
+    try:
+        v_np = np.asarray(mesh.vertices, dtype=np.float64)
+        f_np = np.asarray(mesh.faces, dtype=np.int64)
+        # Signed volume of closed/mostly-closed surface: negative => inward-facing winding
+        v0, v1, v2 = v_np[f_np[:, 0]], v_np[f_np[:, 1]], v_np[f_np[:, 2]]
+        signed_vol = float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0)
+        if signed_vol < 0.0:
+            mesh.faces = f_np[:, [0, 2, 1]]
+            logger.info("Corrected inverted VecShape face winding (signed_vol=%.4f -> outward).", signed_vol)
+    except Exception as exc:
+        logger.debug("Skipped VecShape winding check: %s", exc)
     out_path = Path(output_obj_path).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     mesh.export(str(out_path))

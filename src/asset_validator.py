@@ -123,9 +123,13 @@ def validate_asset(
                             warnings.append(f"Normal map has {inv_z_pct:.1f}% inverted-Z pixels.")
                     elif png.name == "ao.png":
                         black_ao_pct = float((arr.mean(axis=-1) < 5).mean() * 100.0)
+                        ao_mean = float(arr.mean())
                         texture_quality["ao_black_pct"] = round(black_ao_pct, 2)
+                        texture_quality["ao_mean_255"] = round(ao_mean, 1)
                         if black_ao_pct > 20.0:
                             warnings.append(f"AO map has {black_ao_pct:.1f}% pitch-black pixels.")
+                        if ao_mean < 165.0:
+                            warnings.append(f"AO map is unusually dark (mean={ao_mean:.1f}/255); check face winding.")
                     elif png.name == "base_color.png":
                         black_bc_pct = float((arr.sum(axis=-1) == 0).mean() * 100.0)
                         texture_quality["base_color_black_pct"] = round(black_bc_pct, 2)

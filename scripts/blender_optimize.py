@@ -269,11 +269,28 @@ def _bake_channel(
     elif bake_type == "EMIT":
         bpy.ops.object.bake(type="EMIT")
     elif bake_type == "AO":
-        # Self-AO on clean low_obj avoids double-shell interior darkening!
-        if scene.world is None:
-            scene.world = bpy.data.worlds.new("BakeWorld")
-        scene.world.light_settings.distance = 0.25 if hasattr(scene.world, "light_settings") else 0.25
-        bpy.ops.object.bake(type="AO")
+        # Blender 4.0 Cycles ignores deprecated world.light_settings.distance;
+        # use an explicit short-range ShaderNodeAmbientOcclusion routed into Emission for clean bright exterior AO!
+        ao_node = nt.nodes.new("ShaderNodeAmbientOcclusion")
+        ao_node.samples = 16
+        ao_node.inputs["Distance"].default_value = max(0.06, float(max_ray_distance) * 6.0)
+        emit_ao = nt.nodes.new("ShaderNodeEmission")
+        out_n = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
+        if out_n is None:
+            out_n = nt.nodes.new("ShaderNodeOutputMaterial")
+        orig_links = [(l.from_socket, l.to_socket) for l in out_n.inputs["Surface"].links]
+        nt.links.new(ao_node.outputs["AO"], emit_ao.inputs["Color"])
+        nt.links.new(emit_ao.outputs["Emission"], out_n.inputs["Surface"])
+        scene.cycles.samples = 16
+        try:
+            bpy.ops.object.bake(type="EMIT")
+        finally:
+            for l in list(out_n.inputs["Surface"].links):
+                nt.links.remove(l)
+            for frm, to in orig_links:
+                nt.links.new(frm, to)
+            nt.nodes.remove(emit_ao)
+            nt.nodes.remove(ao_node)
     elif bake_type == "ROUGHNESS":
         bpy.ops.object.bake(type="ROUGHNESS")
     else:
@@ -296,8 +313,8 @@ def _bake_channel(
         import numpy as np
 
         px = np.array(img.pixels[:], dtype=np.float32).reshape(-1, 4)
-        # Keep AO subtle and realistic [0.52, 1.0] so metallic/glossy PBR stays gleaming & bright
-        px[:, :3] = 0.52 + 0.48 * np.clip(px[:, :3], 0.0, 1.0)
+        # Short-range exterior AO stays bright on open panels and softly shaded [0.58, 1.0] in crevices
+        px[:, :3] = 0.58 + 0.42 * np.clip(px[:, :3], 0.0, 1.0)
         img.pixels.foreach_set(px.ravel())
 
     img.filepath_raw = str(out_path)
@@ -794,9 +811,18 @@ def main():
             high_obj.hide_render = False
 
     if bake_ao:
-        # Clean single-shell self-AO on low_obj (prevents double-walled interior raycast blackening!)
-        p_ao = _bake_channel(high_obj, low_obj, "AO", bake_res, tex_dir / "ao.png", colorspace="Non-Color", selected_to_active=False)
-        baked_maps["ao"] = {"path": str(p_ao), "resolution": [bake_res, bake_res], "provenance": "baked_self_ao_blender_cycles"}
+        # Clean short-range ShaderNodeAmbientOcclusion on outward-wound exterior low_obj
+        p_ao = _bake_channel(
+            high_obj,
+            low_obj,
+            "AO",
+            bake_res,
+            tex_dir / "ao.png",
+            colorspace="Non-Color",
+            max_ray_distance=ray_dist,
+            selected_to_active=False,
+        )
+        baked_maps["ao"] = {"path": str(p_ao), "resolution": [bake_res, bake_res], "provenance": "baked_short_range_self_ao_blender_cycles"}
 
     bake_s = round(time.perf_counter() - t_bake0, 3)
 

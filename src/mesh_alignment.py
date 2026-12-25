@@ -398,6 +398,16 @@ def align_mesh_to_supratex(
     verts_norm, norm_info = normalize_vertices_to_unit_cube(mesh.vertices, target_extent=target_extent)
     faces = np.asarray(mesh.faces, dtype=np.int64)
 
+    # Guarantee outward-facing face winding BEFORE passing to SUPRA-Tex o_voxel dual contouring!
+    # Inverted winding (e.g., VecShape's raw output) causes o_voxel to create double-walled hollow shells.
+    try:
+        v0, v1, v2 = verts_norm[faces[:, 0]], verts_norm[faces[:, 1]], verts_norm[faces[:, 2]]
+        signed_vol = float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0)
+        if signed_vol < -1e-6:
+            faces = faces[:, [0, 2, 1]].copy()
+    except Exception:
+        pass
+
     gpu_res = None
     if auto_search_orientation and auto_search_scale:
         gpu_res = _try_gpu_nvdiffrast_alignment(verts_norm, faces, cond_path, camera, depth_npy_path)
