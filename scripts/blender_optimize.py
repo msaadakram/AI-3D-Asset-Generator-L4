@@ -84,19 +84,34 @@ def join_and_clean(mesh_objs: list[bpy.types.Object], name: str) -> bpy.types.Ob
     return obj
 
 
-def normalize_pivot_scale_orientation(
+def compute_canonical_normalization(
     obj: bpy.types.Object,
     target_scale: float = 1.0,
     rotate_z_180_for_unity_front: bool = True,
-) -> dict:
-    """Normalize max extent to target_scale meters, place pivot at bottom-center (0,0,0), and orient front to -Y (glTF/Unity +Z)."""
+    alignment_rotation_matrix: list[list[float]] | None = None,
+) -> tuple[Matrix, dict]:
+    """Compute exact 4x4 transform: undo SUPRA-Tex 180 flip & 6-DoF alignment rotation, normalize extent, and seat bottom at Z=0."""
+    rot_total = Matrix.Identity(4)
     if rotate_z_180_for_unity_front:
-        # SUPRA-Tex GLB faces -Z in glTF (+Y in Blender); rotating 180 deg around Z faces -Y in Blender (+Z forward in glTF/Unity)
-        rot_z = Matrix.Rotation(math.pi, 4, "Z")
-        obj.data.transform(rot_z)
-        obj.data.update()
+        rot_total = Matrix.Rotation(math.pi, 4, "Z") @ rot_total
 
+    if alignment_rotation_matrix is not None:
+        # Undo R_align (Y-up glTF space) in Blender Z-up space: M_y2z @ R_align^T @ M_y2z^T
+        m_y2z = Matrix(((1.0, 0.0, 0.0, 0.0), (0.0, 0.0, -1.0, 0.0), (0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)))
+        r_align = Matrix((
+            (float(alignment_rotation_matrix[0][0]), float(alignment_rotation_matrix[0][1]), float(alignment_rotation_matrix[0][2]), 0.0),
+            (float(alignment_rotation_matrix[1][0]), float(alignment_rotation_matrix[1][1]), float(alignment_rotation_matrix[1][2]), 0.0),
+            (float(alignment_rotation_matrix[2][0]), float(alignment_rotation_matrix[2][1]), float(alignment_rotation_matrix[2][2]), 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        ))
+        r_undo_blender = m_y2z @ r_align.transposed() @ m_y2z.transposed()
+        rot_total = r_undo_blender @ rot_total
+
+    # Apply rotation first to measure tight upright AABB
+    obj.data.transform(rot_total)
+    obj.data.update()
     bpy.context.view_layer.update()
+
     bbox = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
     min_v = Vector((min(v.x for v in bbox), min(v.y for v in bbox), min(v.z for v in bbox)))
     max_v = Vector((max(v.x for v in bbox), max(v.y for v in bbox), max(v.z for v in bbox)))
@@ -105,15 +120,26 @@ def normalize_pivot_scale_orientation(
     scale_factor = (target_scale / max_dim) if max_dim > 1e-6 else 1.0
 
     center_xy = Vector(((min_v.x + max_v.x) * 0.5, (min_v.y + max_v.y) * 0.5, min_v.z))
-    xform = Matrix.Diagonal((scale_factor, scale_factor, scale_factor, 1.0)) @ Matrix.Translation(-center_xy)
-    obj.data.transform(xform)
+    scale_xform = Matrix.Diagonal((scale_factor, scale_factor, scale_factor, 1.0)) @ Matrix.Translation(-center_xy)
+    obj.data.transform(scale_xform)
     obj.data.update()
     bpy.context.view_layer.update()
 
+    full_xform = scale_xform @ rot_total
     bbox2 = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
     min2 = [round(min(v[i] for v in bbox2), 4) for i in range(3)]
     max2 = [round(max(v[i] for v in bbox2), 4) for i in range(3)]
-    return {"scale_factor": round(scale_factor, 5), "bbox_min_blender_zup": min2, "bbox_max_blender_zup": max2}
+    return full_xform, {"scale_factor": round(scale_factor, 5), "bbox_min_blender_zup": min2, "bbox_max_blender_zup": max2}
+
+
+def apply_smooth_auto_normals(obj: bpy.types.Object, angle_deg: float = 38.0) -> None:
+    """Enable smooth shading with crisp crease angle so curved surfaces render without faceting."""
+    for poly in obj.data.polygons:
+        poly.use_smooth = True
+    if hasattr(obj.data, "use_auto_smooth"):
+        obj.data.use_auto_smooth = True
+        obj.data.auto_smooth_angle = math.radians(angle_deg)
+    obj.data.update()
 
 
 def triangle_count(obj: bpy.types.Object) -> int:
@@ -532,10 +558,11 @@ def render_multiview_previews(obj: bpy.types.Object, preview_dir: Path, res: int
     scene.camera = cam_obj
 
     views = {
-        "front": Vector((0.0, -dist, radius * 0.15)),
-        "right": Vector((dist, 0.0, radius * 0.15)),
-        "back": Vector((0.0, dist, radius * 0.15)),
-        "left": Vector((-dist, 0.0, radius * 0.15)),
+        "front": Vector((0.0, -dist, radius * 0.22)),
+        "right": Vector((dist, 0.0, radius * 0.22)),
+        "back": Vector((0.0, dist, radius * 0.22)),
+        "left": Vector((-dist, 0.0, radius * 0.22)),
+        "hero": Vector((-dist * 0.68, -dist * 0.72, radius * 0.34)),
     }
     paths = {}
     for vname, offset in views.items():
@@ -558,6 +585,7 @@ def main():
     t0 = time.perf_counter()
 
     input_path = cfg["input_mesh"]
+    pre_dec_path = cfg.get("pre_decimated_mesh")
     output_dir = Path(cfg["output_dir"]).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = cfg.get("asset_name", "asset")
@@ -566,6 +594,7 @@ def main():
     formats = cfg.get("export_formats", ["glb", "fbx", "obj", "ply"])
     normalize_scale = float(cfg.get("normalize_scale_meters", 1.0))
     rotate_z_180 = bool(cfg.get("rotate_z_180_for_unity_front", True))
+    align_rot = cfg.get("alignment_rotation_matrix")
     bake_normal = bool(cfg.get("bake_normal_map", True))
     bake_ao = bool(cfg.get("bake_ao_map", True))
     do_lods = bool(cfg.get("generate_lods", True))
@@ -576,11 +605,13 @@ def main():
     clear_scene()
     imported = import_mesh_file(input_path)
     high_obj = join_and_clean(imported, f"{stem}_HighRes")
-    norm_stats = normalize_pivot_scale_orientation(
+    full_xform, norm_stats = compute_canonical_normalization(
         high_obj,
         target_scale=normalize_scale,
         rotate_z_180_for_unity_front=rotate_z_180,
+        alignment_rotation_matrix=align_rot,
     )
+    apply_smooth_auto_normals(high_obj, angle_deg=38.0)
     high_tris = triangle_count(high_obj)
     high_verts = len(high_obj.data.vertices)
 
@@ -591,18 +622,32 @@ def main():
     bpy.context.view_layer.objects.active = high_obj
     bpy.ops.export_scene.gltf(filepath=str(highres_path), export_format="GLB", use_selection=True, export_yup=True)
 
-    # Duplicate mesh for low-poly game target and immediately detach shared material
-    low_obj = high_obj.copy()
-    low_obj.data = high_obj.data.copy()
-    low_obj.name = stem
-    bpy.context.collection.objects.link(low_obj)
-    low_obj.data.materials.clear()
-    bake_mat = bpy.data.materials.new(name=f"{stem}_BakeTarget")
-    bake_mat.use_nodes = True
-    low_obj.data.materials.append(bake_mat)
-
+    # Build low-poly game target: prefer welded pyfqmr QEM proxy when available, else Blender Decimate
     topology_changed = high_tris > target_tris
-    low_tris = decimate_object(low_obj, target_tris) if topology_changed else high_tris
+    if topology_changed and pre_dec_path and Path(pre_dec_path).is_file():
+        low_imported = import_mesh_file(pre_dec_path)
+        low_obj = join_and_clean(low_imported, stem)
+        low_obj.data.transform(full_xform)
+        low_obj.data.update()
+        low_obj.data.materials.clear()
+        bake_mat = bpy.data.materials.new(name=f"{stem}_BakeTarget")
+        bake_mat.use_nodes = True
+        low_obj.data.materials.append(bake_mat)
+        low_tris = triangle_count(low_obj)
+        decimation_backend = "pyfqmr_qem"
+    else:
+        low_obj = high_obj.copy()
+        low_obj.data = high_obj.data.copy()
+        low_obj.name = stem
+        bpy.context.collection.objects.link(low_obj)
+        low_obj.data.materials.clear()
+        bake_mat = bpy.data.materials.new(name=f"{stem}_BakeTarget")
+        bake_mat.use_nodes = True
+        low_obj.data.materials.append(bake_mat)
+        low_tris = decimate_object(low_obj, target_tris) if topology_changed else high_tris
+        decimation_backend = "blender_collapse"
+
+    apply_smooth_auto_normals(low_obj, angle_deg=38.0)
     low_verts = len(low_obj.data.vertices)
 
     reunwrapped = ensure_clean_uvs(low_obj, force_reunwrap=(topology_changed or len(low_obj.data.uv_layers) == 0))
@@ -664,6 +709,7 @@ def main():
         "optimized_vertices": low_verts,
         "optimized_triangles": low_tris,
         "target_triangles": target_tris,
+        "decimation_backend": decimation_backend,
         "topology_changed": topology_changed,
         "uv_reunwrapped": reunwrapped,
         "normalization": norm_stats,

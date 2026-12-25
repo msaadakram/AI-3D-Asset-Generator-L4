@@ -137,7 +137,14 @@ if not shutil.which("blender"):
 print(subprocess.check_output(["blender", "--version"], text=True).splitlines()[0])
 
 missing = []
-for mod, pkg in [("trimesh","trimesh"),("pyfqmr","pyfqmr"),("kornia","kornia"),("xatlas","xatlas"),("plyfile","plyfile"),("ftfy","ftfy"),("easydict","easydict"),("modelscope","modelscope"),("av","av"),("pyngrok","pyngrok"),("httpx","httpx"),("mcp","mcp")]:
+for mod, pkg in [
+    ("trimesh", "trimesh"), ("pyfqmr", "pyfqmr"), ("kornia", "kornia"),
+    ("xatlas", "xatlas"), ("plyfile", "plyfile"), ("ftfy", "ftfy"),
+    ("easydict", "easydict"), ("modelscope", "modelscope"), ("av", "av"),
+    ("diffusers", "diffusers"), ("peft", "peft"), ("timm", "timm"),
+    ("fastapi", "fastapi"), ("uvicorn", "uvicorn"), ("gradio", "gradio"),
+    ("pyngrok", "pyngrok"), ("httpx", "httpx"), ("mcp", "mcp"),
+]:
     try:
         __import__(mod)
     except ImportError:

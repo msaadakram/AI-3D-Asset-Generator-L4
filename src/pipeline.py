@@ -308,6 +308,7 @@ class AssetGenerationPipeline:
                 output_dir=opt_dir,
                 asset_name=safe_name,
                 target_triangles=target_tris,
+                alignment_rotation_matrix=align_report.get("rotation_matrix"),
                 bake_texture_resolution=self.cfg.texture.native_atlas_resolution,
                 export_formats=formats,
                 normalize_scale_meters=self.cfg.optimization.normalize_scale_meters,

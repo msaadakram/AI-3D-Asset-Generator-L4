@@ -42,6 +42,18 @@ Automated Quality Validation & 4-View Studio Preview Renders
 Final Textured GLB / GLTF / FBX / OBJ / PLY + Deliverable ZIP Package
 ```
 
+## Visual Showcase (Real NVIDIA L4 24 GB Renders)
+
+All previews below were rendered directly in headless Blender 4.0.2 from real assets generated on the NVIDIA L4 GPU (VecShape / Direct3D-V3 1.1 + GPU `nvdiffrast` 6-DoF Depth Alignment + SUPRA-Tex PBR Completion + `pyfqmr` QEM & Cycles PBR Rebaking):
+
+| Hero 3/4 Vehicle (`7.3K` tris, 2K PBR) | 4-View Orthographic (`Sunfoil GT Gold Convertible`) | Stylized Character (`Ultra 4K`, `18K` tris) |
+|:---:|:---:|:---:|
+| ![Sunfoil GT Hero](showcase/08_sunfoil_gt_gold_convertible_hero.png) | ![Sunfoil GT 4-View](showcase/08_sunfoil_gt_gold_convertible.png) | ![Stylized Character](showcase/01_stylized_character_ultra_4k.png) |
+
+| Medieval Watchtower (`3K` tris) | Traffic Obstacle (`1.2K` tris) | Metalwork Candle Jar (`1.5K` tris, 2K PBR) |
+|:---:|:---:|:---:|
+| ![Watchtower](showcase/03_medieval_watchtower.png) | ![Traffic Obstacle](showcase/05_traffic_obstacle.png) | ![Candle Jar](showcase/06_metalwork_candle_jar.png) |
+
 ## Real Measured NVIDIA L4 Benchmarks
 
 All numbers below were measured directly on the target NVIDIA L4 24 GB Google Colab instance and exported to [`benchmarks/l4_benchmarks.json`](benchmarks/l4_benchmarks.json) and [`benchmarks/l4_benchmarks.csv`](benchmarks/l4_benchmarks.csv).

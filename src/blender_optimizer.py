@@ -1,4 +1,4 @@
-"""Python wrapper around headless Blender 4.0.2 game asset optimization & contact-sheet generation."""
+"""Python wrapper around headless Blender 4.0.2 game asset optimization, pyfqmr QEM decimation & contact-sheet generation."""
 from __future__ import annotations
 
 import json
@@ -8,6 +8,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import trimesh
 from PIL import Image, ImageDraw
 
 from .config import PROJECT_ROOT
@@ -40,6 +42,43 @@ def build_preview_contact_sheet(previews: dict[str, str], output_path: Path) -> 
     return str(output_path)
 
 
+def _prepare_pyfqmr_lowpoly(input_mesh: Path, target_triangles: int, out_path: Path) -> Path | None:
+    """Weld UV-seam vertices and run Fast Quadric Mesh Simplification (pyfqmr) cleanly before Blender PBR baking.
+
+    Avoids Blender Decimate stalls/crumpling on o-voxel meshes with high UV-seam boundary edge counts.
+    """
+    if target_triangles <= 0:
+        return None
+    try:
+        import pyfqmr
+
+        raw = trimesh.load(str(input_mesh), force="mesh", process=False)
+        if not isinstance(raw, trimesh.Trimesh) or len(raw.faces) <= target_triangles or len(raw.faces) < 200:
+            return None
+        welded = trimesh.Trimesh(vertices=np.asarray(raw.vertices), faces=np.asarray(raw.faces), process=True)
+        if len(welded.faces) <= target_triangles:
+            return None
+        simp = pyfqmr.Simplify()
+        simp.setMesh(np.asarray(welded.vertices, dtype=np.float64), np.asarray(welded.faces, dtype=np.int32))
+        simp.simplify_mesh(target_count=int(target_triangles), aggressiveness=7, preserve_border=False, verbose=0)
+        sv, sf, _ = simp.getMesh()
+        if len(sf) < 12:
+            return None
+        # Save as GLB (Y-up) so Blender's glTF importer applies the EXACT same axis transform as input_mesh!
+        trimesh.Trimesh(vertices=sv, faces=sf, process=False).export(str(out_path))
+        logger.info(
+            "pyfqmr QEM pre-decimation: %d -> %d tris (%d verts) saved to %s",
+            len(raw.faces),
+            len(sf),
+            len(sv),
+            out_path.name,
+        )
+        return out_path
+    except Exception as exc:
+        logger.warning("pyfqmr pre-decimation skipped (%s); falling back to Blender Decimate", exc)
+        return None
+
+
 def optimize_with_blender(
     input_mesh: str | Path,
     output_dir: str | Path,
@@ -49,6 +88,7 @@ def optimize_with_blender(
     bake_texture_resolution: int = 2048,
     export_formats: list[str] | None = None,
     normalize_scale_meters: float = 1.0,
+    alignment_rotation_matrix: list[list[float]] | None = None,
     bake_normal_map: bool = True,
     bake_ao_map: bool = True,
     generate_lods: bool = True,
@@ -62,23 +102,29 @@ def optimize_with_blender(
     if not blender_bin:
         raise RuntimeError("Blender is not installed on PATH. Run `apt-get install -y blender`.")
 
+    in_path = Path(input_mesh).expanduser().resolve()
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = out_dir / "blender_job.json"
     res_path = out_dir / "blender_result.json"
     log_path = out_dir / "blender.log"
 
-    # Cap Cycles CPU bake at 2048 for fast Colab turnaround unless 1024 requested
+    # Pre-simplify welded mesh with pyfqmr QEM for crisp, spike-free topology at the exact triangle budget
+    proxy_glb = out_dir / f".{asset_name}_pyfqmr_low.glb"
+    pre_dec = _prepare_pyfqmr_lowpoly(in_path, int(target_triangles), proxy_glb)
+
     effective_bake_res = min(2048, max(512, int(bake_texture_resolution)))
 
     job = {
-        "input_mesh": str(Path(input_mesh).expanduser().resolve()),
+        "input_mesh": str(in_path),
+        "pre_decimated_mesh": str(pre_dec) if pre_dec else None,
         "output_dir": str(out_dir),
         "asset_name": asset_name,
         "target_triangles": int(target_triangles),
         "bake_texture_resolution": effective_bake_res,
         "export_formats": export_formats or ["glb", "gltf", "fbx", "obj", "ply"],
         "normalize_scale_meters": float(normalize_scale_meters),
+        "alignment_rotation_matrix": alignment_rotation_matrix,
         "bake_normal_map": bake_normal_map,
         "bake_ao_map": bake_ao_map,
         "generate_lods": generate_lods,
@@ -90,9 +136,13 @@ def optimize_with_blender(
     cfg_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
 
     cmd = [blender_bin, "--background", "--factory-startup", "--python", str(BLENDER_SCRIPT), "--", "--config", str(cfg_path)]
-    logger.info("Running headless Blender optimization: %s -> %d tris", Path(input_mesh).name, target_triangles)
-    with log_path.open("w", encoding="utf-8") as lf:
-        proc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, timeout=timeout_s)
+    logger.info("Running headless Blender optimization: %s -> %d tris", in_path.name, target_triangles)
+    try:
+        with log_path.open("w", encoding="utf-8") as lf:
+            proc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, timeout=timeout_s)
+    finally:
+        if proxy_glb.exists():
+            proxy_glb.unlink(missing_ok=True)
 
     if proc.returncode != 0 or not res_path.is_file():
         tail = log_path.read_text(encoding="utf-8", errors="replace")[-3000:]
@@ -118,7 +168,7 @@ def convert_mesh_format(
         input_mesh,
         out.parent,
         asset_name=out.stem,
-        target_triangles=10_000_000,  # preserve topology
+        target_triangles=10_000_000,
         export_formats=[target_format.lower().lstrip(".")],
         bake_normal_map=False,
         bake_ao_map=False,

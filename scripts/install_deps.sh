@@ -26,7 +26,9 @@ blender --version | head -n 1
 echo "[2/6] Python dependencies (preserving Colab PyTorch + CUDA)..."
 pip install -q --no-input \
   trimesh pyfqmr kornia xatlas ninja plyfile ftfy easydict modelscope av \
-  pyngrok python-multipart httpx pytest pytest-asyncio mcp imageio imageio-ffmpeg
+  diffusers transformers accelerate safetensors timm einops peft \
+  fastapi uvicorn pyngrok python-multipart httpx gradio \
+  pytest pytest-asyncio mcp imageio imageio-ffmpeg
 
 echo "[3/6] Clone official repositories (idempotent)..."
 clone_repo() {
@@ -86,7 +88,12 @@ install_prebuilt_if_matching() {
     echo "All 8 CUDA extensions already installed!"
     return 0
   fi
-  pip install --no-deps --force-reinstall "${to_install[@]}"
+  pip install --no-deps --force-reinstall "${to_install[@]}" || return 1
+  if ! python3 -c "import torch, flash_attn, cudavoxelize, fillhole_cpp, direct3d_texture_voxelization, nvdiffrast.torch, cumesh, flex_gemm, o_voxel" >/dev/null 2>&1; then
+    echo "Prebuilt wheel ABI did not match installed PyTorch ($TORCH_VER); falling back to source build."
+    return 1
+  fi
+  return 0
 }
 
 if ! install_prebuilt_if_matching; then
