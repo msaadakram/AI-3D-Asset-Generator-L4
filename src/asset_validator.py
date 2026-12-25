@@ -107,13 +107,28 @@ def validate_asset(
     elif require_uvs:
         errors.append("Mesh has no UV coordinates.")
 
-    # External texture directory check
+    # External texture directory & PBR map integrity checks
     external_textures: dict[str, list[int]] = {}
+    texture_quality: dict[str, Any] = {}
     if textures_dir and Path(textures_dir).is_dir():
         for png in sorted(Path(textures_dir).glob("*.png")):
             try:
                 with Image.open(png) as im:
                     external_textures[png.name] = [im.width, im.height]
+                    arr = np.asarray(im.convert("RGB"))
+                    if png.name == "normal.png":
+                        inv_z_pct = float((arr[:, :, 2] < 128).mean() * 100.0)
+                        texture_quality["normal_inverted_z_pct"] = round(inv_z_pct, 2)
+                        if inv_z_pct > 2.0:
+                            warnings.append(f"Normal map has {inv_z_pct:.1f}% inverted-Z pixels.")
+                    elif png.name == "ao.png":
+                        black_ao_pct = float((arr.mean(axis=-1) < 5).mean() * 100.0)
+                        texture_quality["ao_black_pct"] = round(black_ao_pct, 2)
+                        if black_ao_pct > 20.0:
+                            warnings.append(f"AO map has {black_ao_pct:.1f}% pitch-black pixels.")
+                    elif png.name == "base_color.png":
+                        black_bc_pct = float((arr.sum(axis=-1) == 0).mean() * 100.0)
+                        texture_quality["base_color_black_pct"] = round(black_bc_pct, 2)
             except Exception:
                 warnings.append(f"Could not read texture PNG: {png.name}")
 
@@ -136,6 +151,7 @@ def validate_asset(
         "uv": uv_info,
         "embedded_textures": embedded_textures,
         "external_textures": external_textures,
+        "texture_quality": texture_quality,
         "errors": errors,
         "warnings": warnings,
     }

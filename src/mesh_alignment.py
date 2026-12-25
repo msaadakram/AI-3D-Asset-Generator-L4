@@ -1,4 +1,4 @@
-"""Camera alignment, coordinate normalization, and GPU nvdiffrast + depth silhouette calibration between Direct3D-V3 and SUPRA-Tex."""
+"""Camera alignment, coordinate normalization, and 7-DoF GPU nvdiffrast (FOV + pose + depth) calibration between Direct3D-V3 and SUPRA-Tex."""
 from __future__ import annotations
 
 import json
@@ -37,18 +37,6 @@ def estimate_analytical_camera(condition_rgba: Path, fov_deg: float = 40.0) -> d
         "image_height": int(h),
         "camera_estimator": "analytical_pinhole_commercial_safe",
     }
-
-
-def _rotation_matrix_yxz(pitch_deg: float, yaw_deg: float, roll_deg: float = 0.0) -> np.ndarray:
-    """Apply yaw around world Y, then pitch around camera X, then roll around camera Z."""
-    rx, ry, rz = map(math.radians, (pitch_deg, yaw_deg, roll_deg))
-    cx, sx = math.cos(rx), math.sin(rx)
-    cy, sy = math.cos(ry), math.sin(ry)
-    cz, sz = math.cos(rz), math.sin(rz)
-    Rx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float64)
-    Ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
-    Rz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-    return Rz @ Rx @ Ry
 
 
 def _rotation_matrix_xyz(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
@@ -170,9 +158,8 @@ def make_targets(G):
         dv_t = torch.zeros((G, G), dtype=torch.bool, device=device)
     return fg_t, d_t, dv_t
 
-angle_x = float(cam["camera_angle_x"])
+init_fov_deg = math.degrees(float(cam["camera_angle_x"]))
 base_dist = float(cam["distance"])
-tan_half = math.tan(angle_x / 2.0)
 
 def rot_batch(poses, base_R):
     arr = np.deg2rad(np.array(poses, dtype=np.float32))
@@ -182,21 +169,23 @@ def rot_batch(poses, base_R):
     Rx = np.zeros((B, 3, 3), np.float32); Rx[:, 0, 0] = 1; Rx[:, 1, 1] = cx; Rx[:, 1, 2] = -sx; Rx[:, 2, 1] = sx; Rx[:, 2, 2] = cx
     Ry = np.zeros((B, 3, 3), np.float32); Ry[:, 1, 1] = 1; Ry[:, 0, 0] = cy; Ry[:, 0, 2] = sy; Ry[:, 2, 0] = -sy; Ry[:, 2, 2] = cy
     Rz = np.zeros((B, 3, 3), np.float32); Rz[:, 2, 2] = 1; Rz[:, 0, 0] = cz; Rz[:, 0, 1] = -sz; Rz[:, 1, 0] = sz; Rz[:, 1, 1] = cz
-    R = (Rz @ Rx @ Ry) @ base_R[None, :, :]
-    return torch.tensor(R, dtype=torch.float32, device=device)
+    return torch.tensor((Rz @ Rx @ Ry) @ base_R[None, :, :], dtype=torch.float32, device=device)
 
 def eval_batch(params, base_R, G, fg_t, d_t, dv_t):
+    # params: (pitch, yaw, roll, fov_deg, dist_scale, tx, ty)
     R = rot_batch([(p[0], p[1], p[2]) for p in params], base_R)
-    sc = torch.tensor([p[3] for p in params], dtype=torch.float32, device=device)[:, None]
-    tx = torch.tensor([p[4] for p in params], dtype=torch.float32, device=device)[:, None]
-    ty = torch.tensor([p[5] for p in params], dtype=torch.float32, device=device)[:, None]
+    fov = torch.tensor([math.radians(p[3]) for p in params], dtype=torch.float32, device=device)[:, None]
+    tan_h = torch.tan(fov * 0.5)
+    sc = torch.tensor([p[4] for p in params], dtype=torch.float32, device=device)[:, None]
+    tx = torch.tensor([p[5] for p in params], dtype=torch.float32, device=device)[:, None]
+    ty = torch.tensor([p[6] for p in params], dtype=torch.float32, device=device)[:, None]
     dist = base_dist * sc
     vr = torch.matmul(pv_t[None, :, :], R.transpose(1, 2))
     x = vr[:, :, 0] + tx
     y = vr[:, :, 1] + ty
     z_cam = dist - vr[:, :, 2]
     near, far = 0.05, 50.0
-    pos_clip = torch.stack([x / tan_half, -y / tan_half, (z_cam * (far + near) - 2.0 * far * near) / (far - near), z_cam], dim=-1).contiguous()
+    pos_clip = torch.stack([x / tan_h, -y / tan_h, (z_cam * (far + near) - 2.0 * far * near) / (far - near), z_cam], dim=-1).contiguous()
     rast, _ = nvdr.rasterize(glctx, pos_clip, pf_t, resolution=[G, G])
     sil = rast[:, :, :, 3] > 0
     inter = (sil & fg_t[None]).sum(dim=(1, 2)).float()
@@ -225,51 +214,78 @@ ys, xs = np.where(fg128.cpu().numpy())
 cx_img = float((xs.mean() / 128.0 - 0.5) * 2.0) if len(xs) else 0.0
 cy_img = float(-(ys.mean() / 128.0 - 0.5) * 2.0) if len(ys) else 0.0
 
-# Test native Y-up and Z-up -> Y-up bases
 bases = [
     ("yup", np.eye(3, dtype=np.float32)),
     ("zup_to_yup", np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=np.float32)),
 ]
-w_depth = 0.25 if depth_ref is not None else 0.0
+w_depth_coarse = 0.35 if depth_ref is not None else 0.0
+tan_init = math.tan(math.radians(init_fov_deg) * 0.5)
 
-best_coarse = (-9.0, "yup", bases[0][1], [0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+# Stage 1: Coarse full 360 yaw x pitch x scale at initial FOV (plus telephoto 25 deg probe)
+best_coarse = (-9.0, "yup", bases[0][1], [0.0, 0.0, 0.0, init_fov_deg, 1.0, 0.0, 0.0])
 for bname, bR in bases:
     grid = []
-    for y in range(0, 360, 10):
-        for p in range(-20, 35, 5):
-            for s in (0.75, 0.85, 0.95, 1.05, 1.15):
-                tx0 = cx_img * base_dist * s * tan_half
-                ty0 = cy_img * base_dist * s * tan_half
-                grid.append((float(p), float(y), 0.0, s, tx0, ty0))
+    for fov_d in sorted({round(init_fov_deg, 1), 25.0}):
+        s_ratio = tan_init / math.tan(math.radians(fov_d) * 0.5)
+        for y in range(0, 360, 10):
+            for p in range(-15, 30, 5):
+                for mult in (0.78, 0.90, 1.02, 1.14):
+                    sc = mult * s_ratio
+                    tx0 = cx_img * base_dist * sc * math.tan(math.radians(fov_d) * 0.5)
+                    ty0 = cy_img * base_dist * sc * math.tan(math.radians(fov_d) * 0.5)
+                    grid.append((float(p), float(y), 0.0, float(fov_d), float(sc), tx0, ty0))
     ious, dcorrs = [], []
     for i in range(0, len(grid), 256):
         io, dc, _, _ = eval_batch(grid[i:i+256], bR, 128, fg128, d128, dv128)
         ious.append(io); dcorrs.append(dc)
     ious = np.concatenate(ious); dcorrs = np.concatenate(dcorrs)
     bonus = 0.015 if bname == "yup" else 0.0
-    scores = ious + w_depth * np.clip(dcorrs, -1.0, 1.0) + bonus
+    scores = ious + w_depth_coarse * np.clip(dcorrs, -1.0, 1.0) + bonus
     k = int(np.argmax(scores))
     if float(scores[k]) > best_coarse[0]:
         best_coarse = (float(scores[k]), bname, bR, list(grid[k]))
 
 _, best_bname, best_bR, best_p = best_coarse
 fg256, d256, dv256 = make_targets(256)
-w_fine = 0.18 if depth_ref is not None else 0.0
-for step_ang, step_sc, step_sh in ((4.0, 0.04, 0.025), (2.0, 0.02, 0.012), (0.8, 0.008, 0.005), (0.3, 0.003, 0.002)):
-    for _ in range(2):
-        c1 = [
-            (best_p[0]+dp*step_ang, best_p[1]+dy*step_ang, best_p[2], max(0.45, min(1.80, best_p[3]+ds*step_sc)), best_p[4], best_p[5])
-            for dy in (-2,-1,0,1,2) for dp in (-2,-1,0,1,2) for ds in (-2,-1,0,1,2)
-        ]
-        io, dc, _, _ = eval_batch(c1, best_bR, 256, fg256, d256, dv256)
-        best_p = list(c1[int(np.argmax(io + w_fine * np.clip(dc, -1.0, 1.0)))])
 
+# Stage 2: 7-DoF coordinate refinement (pitch, yaw, roll, FOV, scale, tx, ty) at 256x256
+# Weight depth correlation strongly (0.45) + geo_in (0.08) so internal features (windshield/wheels/faces) lock cleanly!
+w_depth_fine = 0.45 if depth_ref is not None else 0.0
+w_geoin = 0.08
+for step_ang, step_fov, step_sc, step_sh in (
+    (4.0, 6.0, 0.06, 0.025),
+    (2.0, 3.0, 0.025, 0.012),
+    (0.8, 1.5, 0.010, 0.005),
+    (0.3, 0.6, 0.004, 0.002),
+):
+    for _ in range(2):
+        # Optimize pitch, yaw, FOV, scale jointly
+        c1 = []
+        for dp in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for df in (-1, 0, 1):
+                    nfov = max(18.0, min(58.0, best_p[3] + df * step_fov))
+                    # Keep projected size roughly invariant as FOV shifts
+                    fov_scale_comp = math.tan(math.radians(best_p[3]) * 0.5) / math.tan(math.radians(nfov) * 0.5)
+                    for ds in (-1, 0, 1):
+                        nsc = max(0.35, min(2.40, best_p[4] * fov_scale_comp + ds * step_sc))
+                        c1.append((best_p[0] + dp * step_ang, best_p[1] + dy * step_ang, best_p[2], nfov, nsc, best_p[5], best_p[6]))
+        io, dc, gi, _ = eval_batch(c1, best_bR, 256, fg256, d256, dv256)
+        best_p = list(c1[int(np.argmax(io + w_depth_fine * np.clip(dc, -1.0, 1.0) + w_geoin * gi))])
+
+        # Optimize roll, tx, ty jointly
         c2 = [
-            (best_p[0], best_p[1], max(-10.0, min(10.0, best_p[2]+dr*(step_ang*0.5))), best_p[3], max(-0.12, min(0.12, best_p[4]+dtx*step_sh)), max(-0.12, min(0.12, best_p[5]+dty*step_sh)))
-            for dr in (-2,-1,0,1,2) for dtx in (-2,-1,0,1,2) for dty in (-2,-1,0,1,2)
+            (
+                best_p[0], best_p[1],
+                max(-8.0, min(8.0, best_p[2] + dr * (step_ang * 0.4))),
+                best_p[3], best_p[4],
+                max(-0.12, min(0.12, best_p[5] + dtx * step_sh)),
+                max(-0.12, min(0.12, best_p[6] + dty * step_sh)),
+            )
+            for dr in (-2, -1, 0, 1, 2) for dtx in (-2, -1, 0, 1, 2) for dty in (-2, -1, 0, 1, 2)
         ]
-        io2, dc2, _, _ = eval_batch(c2, best_bR, 256, fg256, d256, dv256)
-        best_p = list(c2[int(np.argmax(io2 + w_fine * np.clip(dc2, -1.0, 1.0)))])
+        io2, dc2, gi2, _ = eval_batch(c2, best_bR, 256, fg256, d256, dv256)
+        best_p = list(c2[int(np.argmax(io2 + w_depth_fine * np.clip(dc2, -1.0, 1.0) + w_geoin * gi2))])
 
 io, dc, gi, ic = eval_batch([tuple(best_p)], best_bR, 256, fg256, d256, dv256)
 R_final = rot_batch([(best_p[0], best_p[1], best_p[2])], best_bR)[0].cpu().numpy()
@@ -279,14 +295,16 @@ out = {
     "pitch_deg": round(float(best_p[0]), 3),
     "yaw_deg": round(float(best_p[1]) % 360.0, 3),
     "roll_deg": round(float(best_p[2]), 3),
-    "mesh_scale": round(float(best_p[3]), 5),
-    "shift_xyz": [round(float(best_p[4]), 5), round(float(best_p[5]), 5), 0.0],
+    "fov_deg": round(float(best_p[3]), 3),
+    "camera_angle_x": round(float(math.radians(best_p[3])), 6),
+    "mesh_scale": round(float(best_p[4]), 5),
+    "shift_xyz": [round(float(best_p[5]), 5), round(float(best_p[6]), 5), 0.0],
     "rotation_matrix": R_final.astype(float).tolist(),
     "iou": round(float(io[0]), 4),
     "depth_correlation": round(float(dc[0]), 4) if depth_ref is not None else None,
     "geo_in": round(float(gi[0]), 4),
     "img_cov": round(float(ic[0]), 4),
-    "solver": "gpu_nvdiffrast_6dof_depth",
+    "solver": "gpu_nvdiffrast_7dof_fov_depth",
 }
 Path(req["result_json"]).write_text(json.dumps(out, indent=2), encoding="utf-8")
 '''
@@ -299,7 +317,7 @@ def _try_gpu_nvdiffrast_alignment(
     camera: dict[str, Any],
     depth_npy_path: Path | None,
 ) -> dict[str, Any] | None:
-    """Run 6-DoF GPU nvdiffrast + depth alignment inside an isolated subprocess (0 MiB retained in parent)."""
+    """Run 7-DoF GPU nvdiffrast (FOV + pose + depth) alignment in an isolated subprocess (0 MiB retained)."""
     if len(faces) < 200:
         return None
     try:
@@ -359,16 +377,7 @@ def align_mesh_to_supratex(
     target_extent: float = 0.92,
     depth_npy_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Align a Direct3D-V3 (or user) mesh to SUPRA-Tex canonical coordinates & camera.
-
-    Uses isolated GPU nvdiffrast 6-DoF silhouette + MoGe-2 depth alignment when CUDA is available
-    (retaining 0 MiB VRAM in parent), with automatic pure-CPU fallback for lightweight meshes/tests.
-
-    Writes:
-      - geometry.npz (`verts` float32 [N,3] in [-0.5, 0.5]^3, `faces` int64 [M,3])
-      - camera.json (with calibrated `mesh_scale`)
-      - alignment_report.json (exact transformation matrix, Euler angles & verified silhouette IoU)
-    """
+    """Align a Direct3D-V3 (or user) mesh to SUPRA-Tex canonical coordinates & camera (7-DoF FOV + pose + depth)."""
     mesh = trimesh.load(str(mesh_path), force="mesh", process=False)
     if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0 or len(mesh.vertices) == 0:
         raise ValueError(f"Invalid or empty mesh at {mesh_path}")
@@ -393,12 +402,15 @@ def align_mesh_to_supratex(
     if auto_search_orientation and auto_search_scale:
         gpu_res = _try_gpu_nvdiffrast_alignment(verts_norm, faces, cond_path, camera, depth_npy_path)
 
+    calibrated_angle_x = float(camera["camera_angle_x"])
     if gpu_res is not None:
         R_best = np.asarray(gpu_res["rotation_matrix"], dtype=np.float64)
         best_shift = np.asarray(gpu_res["shift_xyz"], dtype=np.float64)
+        calibrated_angle_x = float(gpu_res["camera_angle_x"])
         best = {
-            "name": f"{gpu_res['base_axis']}_y{gpu_res['yaw_deg']:.1f}_p{gpu_res['pitch_deg']:.1f}",
+            "name": f"{gpu_res['base_axis']}_y{gpu_res['yaw_deg']:.1f}_p{gpu_res['pitch_deg']:.1f}_fov{gpu_res['fov_deg']:.1f}",
             "euler_deg": [gpu_res["pitch_deg"], gpu_res["yaw_deg"], gpu_res["roll_deg"]],
+            "fov_deg": gpu_res["fov_deg"],
             "iou": gpu_res["iou"],
             "depth_correlation": gpu_res.get("depth_correlation"),
             "geo_in": gpu_res["geo_in"],
@@ -407,7 +419,6 @@ def align_mesh_to_supratex(
             "solver": gpu_res["solver"],
         }
     else:
-        # Pure-CPU fallback (used for tiny unit-test meshes or CPU-only environments)
         grid_res = 256
         with Image.open(cond_path) as img:
             alpha = np.asarray(
@@ -415,7 +426,6 @@ def align_mesh_to_supratex(
                 dtype=np.uint8,
             )
         fg_mask = alpha > 127
-
         norm_mesh = trimesh.Trimesh(vertices=verts_norm, faces=faces, process=False)
         sample_pts = _sample_surface_points(norm_mesh, max_points=60_000)
 
@@ -438,6 +448,7 @@ def align_mesh_to_supratex(
         best = {
             "name": "identity",
             "euler_deg": [0.0, 0.0, 0.0],
+            "fov_deg": round(math.degrees(calibrated_angle_x), 2),
             "R": np.eye(3),
             "iou": -1.0,
             "depth_correlation": None,
@@ -458,7 +469,6 @@ def align_mesh_to_supratex(
                     best.update(
                         {"name": name, "euler_deg": list(euler), "R": R, "iou": iou, "geo_in": geo_in, "img_cov": img_cov, "mesh_scale": sc}
                     )
-
         R_best = best["R"]
         best_shift = np.zeros(3, dtype=np.float64)
         if auto_search_scale:
@@ -470,7 +480,6 @@ def align_mesh_to_supratex(
                 if iou > best["iou"]:
                     best["iou"], best["geo_in"], best["img_cov"], best["mesh_scale"] = iou, geo_in, img_cov, float(sc)
 
-    # Apply best rotation + shift and strictly clamp within SUPRA-Tex's [-0.495, 0.495]^3 AABB
     aligned_verts = ((verts_norm @ R_best.T) + best_shift).astype(np.float32)
     max_abs = float(np.abs(aligned_verts).max())
     if max_abs > 0.495:
@@ -483,6 +492,7 @@ def align_mesh_to_supratex(
     np.savez_compressed(geometry_npz, verts=aligned_verts, faces=faces)
 
     calibrated_camera = dict(camera)
+    calibrated_camera["camera_angle_x"] = round(float(calibrated_angle_x), 6)
     calibrated_camera["mesh_scale"] = round(float(best["mesh_scale"]), 5)
     out_camera_path = out_dir / "camera.json"
     out_camera_path.write_text(json.dumps(calibrated_camera, indent=2) + "\n", encoding="utf-8")
@@ -496,6 +506,7 @@ def align_mesh_to_supratex(
         "solver": best.get("solver", "cpu_silhouette_fallback"),
         "selected_orientation": best["name"],
         "euler_deg": list(best["euler_deg"]),
+        "calibrated_fov_deg": best.get("fov_deg"),
         "rotation_matrix": R_best.tolist(),
         "shift_xyz": best_shift.tolist(),
         "normalization": norm_info,

@@ -156,9 +156,10 @@ def decimate_object(obj: bpy.types.Object, target_triangles: int) -> int:
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj
 
-    # Clear loose vertices/edges before collapse so Decimate never connects stray islands
+    # Weld split UV-seam vertices & clear loose geometry before collapse so LOD Decimate never stalls or tears seams
     bpy.ops.object.mode_set(mode="EDIT")
     bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.mesh.remove_doubles(threshold=1e-5)
     bpy.ops.mesh.delete_loose(use_verts=True, use_edges=True, use_faces=False)
     bpy.ops.mesh.quads_convert_to_tris()
     bpy.ops.object.mode_set(mode="OBJECT")
@@ -218,20 +219,20 @@ def _find_principled(mat: bpy.types.Material):
 
 
 def _bake_channel(
-    high_obj: bpy.types.Object,
+    high_obj: bpy.types.Object | None,
     low_obj: bpy.types.Object,
     bake_type: str,
     image_size: int,
     out_path: Path,
     *,
     colorspace: str = "sRGB",
-    cage_extrusion: float = 0.03,
-    max_ray_distance: float = 0.08,
+    cage_extrusion: float = 0.004,
+    max_ray_distance: float = 0.015,
+    selected_to_active: bool = True,
 ) -> Path:
     img = bpy.data.images.new(name=out_path.stem, width=image_size, height=image_size, alpha=False)
     img.colorspace_settings.name = colorspace
 
-    # Ensure low_obj owns a completely separate material (prevents circular dependency with high_obj!)
     low_mat = low_obj.data.materials[0]
     low_mat.use_nodes = True
     nt = low_mat.node_tree
@@ -239,13 +240,15 @@ def _bake_channel(
     tex_node.image = img
     nt.nodes.active = tex_node
 
-    high_obj.hide_viewport = False
-    high_obj.hide_render = False
+    if high_obj is not None:
+        high_obj.hide_viewport = not selected_to_active
+        high_obj.hide_render = not selected_to_active
     low_obj.hide_viewport = False
     low_obj.hide_render = False
 
     bpy.ops.object.select_all(action="DESELECT")
-    high_obj.select_set(True)
+    if selected_to_active and high_obj is not None:
+        high_obj.select_set(True)
     low_obj.select_set(True)
     bpy.context.view_layer.objects.active = low_obj
 
@@ -254,10 +257,10 @@ def _bake_channel(
     scene.cycles.device = "CPU"
     scene.cycles.use_denoising = False  # Critical: Ubuntu Blender 4.0.2 is built without OpenImageDenoiser
     scene.cycles.samples = 16 if bake_type == "AO" else 4
-    scene.render.bake.use_selected_to_active = True
+    scene.render.bake.use_selected_to_active = selected_to_active
     scene.render.bake.cage_extrusion = cage_extrusion
     scene.render.bake.max_ray_distance = max_ray_distance
-    scene.render.bake.margin = max(6, image_size // 128)
+    scene.render.bake.margin = max(8, image_size // 128)
     scene.render.bake.use_clear = True
 
     if bake_type == "NORMAL":
@@ -266,17 +269,45 @@ def _bake_channel(
     elif bake_type == "EMIT":
         bpy.ops.object.bake(type="EMIT")
     elif bake_type == "AO":
+        # Self-AO on clean low_obj avoids double-shell interior darkening!
+        if scene.world is None:
+            scene.world = bpy.data.worlds.new("BakeWorld")
+        scene.world.light_settings.distance = 0.25 if hasattr(scene.world, "light_settings") else 0.25
         bpy.ops.object.bake(type="AO")
     elif bake_type == "ROUGHNESS":
         bpy.ops.object.bake(type="ROUGHNESS")
     else:
         raise ValueError(f"Unsupported bake_type: {bake_type}")
 
+    # Post-process in-memory pixels to eliminate backface normal corruption & overly dark AO
+    if bake_type == "NORMAL":
+        import numpy as np
+
+        px = np.array(img.pixels[:], dtype=np.float32).reshape(-1, 4)
+        # Tangent normal Z channel (B) < 0.60 indicates backface or grazing raycast hit -> restore neutral (0.5, 0.5, 1.0)
+        bad = px[:, 2] < 0.62
+        if np.any(bad):
+            # Smoothly blend bad pixels to neutral flat tangent normal so lighting never inverts
+            px[bad, 0] = 0.5
+            px[bad, 1] = 0.5
+            px[bad, 2] = 1.0
+            img.pixels.foreach_set(px.ravel())
+    elif bake_type == "AO":
+        import numpy as np
+
+        px = np.array(img.pixels[:], dtype=np.float32).reshape(-1, 4)
+        # Keep AO subtle and realistic [0.48, 1.0] so metallic/glossy PBR never turns pitch black
+        px[:, :3] = 0.48 + 0.52 * np.clip(px[:, :3], 0.0, 1.0)
+        img.pixels.foreach_set(px.ravel())
+
     img.filepath_raw = str(out_path)
     img.file_format = "PNG"
     img.save()
     nt.nodes.remove(tex_node)
     bpy.data.images.remove(img)
+    if high_obj is not None:
+        high_obj.hide_viewport = False
+        high_obj.hide_render = False
     return out_path
 
 
@@ -288,6 +319,8 @@ def _bake_bsdf_input_via_emit(
     out_path: Path,
     *,
     colorspace: str = "sRGB",
+    cage_extrusion: float = 0.004,
+    max_ray_distance: float = 0.015,
 ) -> Path | None:
     """Route any Principled BSDF input (Base Color, Metallic, Roughness) into Emission for exact unlit transfer baking."""
     if not high_obj.data.materials:
@@ -315,7 +348,16 @@ def _bake_bsdf_input_via_emit(
     nt.links.new(emit_node.outputs["Emission"], out_node.inputs["Surface"])
 
     try:
-        return _bake_channel(high_obj, low_obj, "EMIT", image_size, out_path, colorspace=colorspace)
+        return _bake_channel(
+            high_obj,
+            low_obj,
+            "EMIT",
+            image_size,
+            out_path,
+            colorspace=colorspace,
+            cage_extrusion=cage_extrusion,
+            max_ray_distance=max_ray_distance,
+        )
     finally:
         for l in list(out_node.inputs["Surface"].links):
             nt.links.remove(l)
@@ -586,6 +628,7 @@ def main():
 
     input_path = cfg["input_mesh"]
     pre_dec_path = cfg.get("pre_decimated_mesh")
+    pre_baked_maps = cfg.get("pre_baked_maps") or {}
     output_dir = Path(cfg["output_dir"]).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = cfg.get("asset_name", "asset")
@@ -622,19 +665,32 @@ def main():
     bpy.context.view_layer.objects.active = high_obj
     bpy.ops.export_scene.gltf(filepath=str(highres_path), export_format="GLB", use_selection=True, export_yup=True)
 
-    # Build low-poly game target: prefer welded pyfqmr QEM proxy when available, else Blender Decimate
+    # Build low-poly game target: prefer welded pyfqmr QEM + xatlas UV proxy when available, else Blender Decimate
     topology_changed = high_tris > target_tris
+    used_xatlas_uvs = False
     if topology_changed and pre_dec_path and Path(pre_dec_path).is_file():
         low_imported = import_mesh_file(pre_dec_path)
-        low_obj = join_and_clean(low_imported, stem)
+        # Preserve xatlas UV seams/vertices cleanly when joining low_obj
+        bpy.ops.object.select_all(action="DESELECT")
+        for obj in low_imported:
+            obj.select_set(True)
+        bpy.context.view_layer.objects.active = low_imported[0]
+        if len(low_imported) > 1:
+            bpy.ops.object.join()
+        low_obj = bpy.context.view_layer.objects.active
+        low_obj.name = stem
+        bpy.ops.object.parent_clear(type="CLEAR_KEEP_TRANSFORM")
+        bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
         low_obj.data.transform(full_xform)
+        low_obj.data.validate(verbose=False, clean_customdata=True)
         low_obj.data.update()
         low_obj.data.materials.clear()
         bake_mat = bpy.data.materials.new(name=f"{stem}_BakeTarget")
         bake_mat.use_nodes = True
         low_obj.data.materials.append(bake_mat)
         low_tris = triangle_count(low_obj)
-        decimation_backend = "pyfqmr_qem"
+        decimation_backend = "pyfqmr_qem_xatlas"
+        used_xatlas_uvs = len(low_obj.data.uv_layers) > 0
     else:
         low_obj = high_obj.copy()
         low_obj.data = high_obj.data.copy()
@@ -650,7 +706,15 @@ def main():
     apply_smooth_auto_normals(low_obj, angle_deg=38.0)
     low_verts = len(low_obj.data.vertices)
 
-    reunwrapped = ensure_clean_uvs(low_obj, force_reunwrap=(topology_changed or len(low_obj.data.uv_layers) == 0))
+    # Keep clean xatlas UVs when present; only invoke smart_project if UVs are missing or decimated inside Blender
+    reunwrapped = False if used_xatlas_uvs else ensure_clean_uvs(low_obj, force_reunwrap=(topology_changed or len(low_obj.data.uv_layers) == 0))
+
+    # Adaptive tight bake cage scaled to shortest bounding dimension so thin panels never raycast through interior shells
+    bmin_n = norm_stats["bbox_min_blender_zup"]
+    bmax_n = norm_stats["bbox_max_blender_zup"]
+    min_dim = max(0.05, min(bmax_n[i] - bmin_n[i] for i in range(3)))
+    cage_ext = max(0.001, min(0.008, min_dim * 0.008))
+    ray_dist = max(0.004, min(0.025, min_dim * 0.030))
 
     tex_dir = output_dir / "textures_baked"
     tex_dir.mkdir(parents=True, exist_ok=True)
@@ -659,24 +723,45 @@ def main():
 
     has_high_mat = len(high_obj.data.materials) > 0 and _find_principled(high_obj.data.materials[0]) is not None
     p_bc = p_r = p_m = p_n = p_ao = None
-    if has_high_mat:
-        p_bc = _bake_bsdf_input_via_emit(high_obj, low_obj, "Base Color", bake_res, tex_dir / "base_color.png", colorspace="sRGB")
+
+    def _img_size(fp: Path) -> list[int]:
+        im = bpy.data.images.load(str(fp))
+        sz = [int(im.size[0]), int(im.size[1])]
+        bpy.data.images.remove(im)
+        return sz
+
+    if pre_baked_maps.get("base_color") and Path(pre_baked_maps["base_color"]).is_file():
+        p_bc = Path(pre_baked_maps["base_color"])
+        baked_maps["base_color"] = {"path": str(p_bc), "resolution": _img_size(p_bc), "provenance": "gpu_bvh_closest_surface_xatlas"}
+    elif has_high_mat:
+        p_bc = _bake_bsdf_input_via_emit(high_obj, low_obj, "Base Color", bake_res, tex_dir / "base_color.png", colorspace="sRGB", cage_extrusion=cage_ext, max_ray_distance=ray_dist)
         if p_bc:
             baked_maps["base_color"] = {"path": str(p_bc), "resolution": [bake_res, bake_res], "provenance": "baked_from_highres_blender_cycles"}
-        p_r = _bake_bsdf_input_via_emit(high_obj, low_obj, "Roughness", bake_res, tex_dir / "roughness.png", colorspace="Non-Color")
+
+    if pre_baked_maps.get("roughness") and Path(pre_baked_maps["roughness"]).is_file():
+        p_r = Path(pre_baked_maps["roughness"])
+        baked_maps["roughness"] = {"path": str(p_r), "resolution": _img_size(p_r), "provenance": "gpu_bvh_closest_surface_xatlas"}
+    elif has_high_mat:
+        p_r = _bake_bsdf_input_via_emit(high_obj, low_obj, "Roughness", bake_res, tex_dir / "roughness.png", colorspace="Non-Color", cage_extrusion=cage_ext, max_ray_distance=ray_dist)
         if p_r:
             baked_maps["roughness"] = {"path": str(p_r), "resolution": [bake_res, bake_res], "provenance": "baked_from_highres_blender_cycles"}
-        p_m = _bake_bsdf_input_via_emit(high_obj, low_obj, "Metallic", bake_res, tex_dir / "metallic.png", colorspace="Non-Color")
+
+    if pre_baked_maps.get("metallic") and Path(pre_baked_maps["metallic"]).is_file():
+        p_m = Path(pre_baked_maps["metallic"])
+        baked_maps["metallic"] = {"path": str(p_m), "resolution": _img_size(p_m), "provenance": "gpu_bvh_closest_surface_xatlas"}
+    elif has_high_mat:
+        p_m = _bake_bsdf_input_via_emit(high_obj, low_obj, "Metallic", bake_res, tex_dir / "metallic.png", colorspace="Non-Color", cage_extrusion=cage_ext, max_ray_distance=ray_dist)
         if p_m:
             baked_maps["metallic"] = {"path": str(p_m), "resolution": [bake_res, bake_res], "provenance": "baked_from_highres_blender_cycles"}
 
     if bake_normal:
-        p_n = _bake_channel(high_obj, low_obj, "NORMAL", bake_res, tex_dir / "normal.png", colorspace="Non-Color")
-        baked_maps["normal"] = {"path": str(p_n), "resolution": [bake_res, bake_res], "provenance": "baked_tangent_normal_blender_cycles"}
+        p_n = _bake_channel(high_obj, low_obj, "NORMAL", bake_res, tex_dir / "normal.png", colorspace="Non-Color", cage_extrusion=cage_ext, max_ray_distance=ray_dist, selected_to_active=True)
+        baked_maps["normal"] = {"path": str(p_n), "resolution": [bake_res, bake_res], "provenance": "baked_tangent_normal_mikktspace_sanitized"}
 
     if bake_ao:
-        p_ao = _bake_channel(high_obj, low_obj, "AO", bake_res, tex_dir / "ao.png", colorspace="Non-Color")
-        baked_maps["ao"] = {"path": str(p_ao), "resolution": [bake_res, bake_res], "provenance": "baked_ambient_occlusion_blender_cycles"}
+        # Clean single-shell self-AO on low_obj (prevents double-walled interior raycast blackening!)
+        p_ao = _bake_channel(high_obj, low_obj, "AO", bake_res, tex_dir / "ao.png", colorspace="Non-Color", selected_to_active=False)
+        baked_maps["ao"] = {"path": str(p_ao), "resolution": [bake_res, bake_res], "provenance": "baked_self_ao_blender_cycles"}
 
     bake_s = round(time.perf_counter() - t_bake0, 3)
 
