@@ -29,7 +29,7 @@ texture:
   decimation_target: 500000
   use_depth_prefilter: true
   remove_floaters: true
-  refine_visible_texture: false
+  refine_visible_texture: true
   gutter_padding: true
   bake_chunk_size: 131072
   upscale_texture: false

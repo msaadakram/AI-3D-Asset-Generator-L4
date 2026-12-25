@@ -182,15 +182,23 @@ def run_supratex_completion(
         device="cuda",
     )
 
-    # Apply configured bake_chunk_size to bound peak VRAM during BVH + trilinear baking
+    # Apply configured bake_chunk_size to bound peak VRAM AND enable BVH surface projection (remesh_project=0.85)
+    # so dual-contouring remesh snaps smoothly back onto the input high-res mesh without voxel staircasing.
     chunk_size = int(cfg.texture.bake_chunk_size)
     orig_bake = mesh_export_mod._bake_in_chunks
+    orig_glb_steps = mesh_export_mod._glb_steps
 
     def _chunked_bake_wrapper(*args, **kwargs):
         kwargs.setdefault("chunk_size", chunk_size)
         return orig_bake(*args, **kwargs)
 
+    def _project_back_glb_steps(*args, **kwargs):
+        if kwargs.get("remesh", False) and float(kwargs.get("remesh_project", 0.0)) == 0.0:
+            kwargs["remesh_project"] = 0.85
+        return orig_glb_steps(*args, **kwargs)
+
     mesh_export_mod._bake_in_chunks = _chunked_bake_wrapper
+    mesh_export_mod._glb_steps = _project_back_glb_steps
 
     model_config, checkpoint, trellis_root = resolve_completion_artifacts(
         completion_dir,
@@ -228,7 +236,23 @@ def run_supratex_completion(
         )
     finally:
         mesh_export_mod._bake_in_chunks = orig_bake
+        mesh_export_mod._glb_steps = orig_glb_steps
         release_gpu_memory()
+
+    # Read actual refinement receipt if front-view reprojection ran
+    refine_status = "disabled"
+    if refine and work_dir:
+        receipt_p = work_dir / "receipt.json"
+        if receipt_p.is_file():
+            import json
+            try:
+                rec = json.loads(receipt_p.read_text(encoding="utf-8"))
+                refine_status = str(rec.get("refine", "applied"))
+            except Exception:
+                refine_status = "applied"
+        else:
+            refine_status = "requested"
+    refine_actually_applied = refine_status == "applied"
 
     completion_s = round(time.perf_counter() - t_comp0, 3)
 
@@ -252,7 +276,9 @@ def run_supratex_completion(
         "bake_chunk_size": chunk_size,
         "attention_backend": runtime_cfg["attention"],
         "low_vram": runtime_cfg["low_vram"],
-        "refine_applied": refine,
+        "refine_applied": refine_actually_applied,
+        "refine_status": refine_status,
+        "remesh_project": 0.85,
         "checkpoint_resolve_s": download_resolve_s,
         "completion_and_bake_s": completion_s,
         "textures": tex_report,

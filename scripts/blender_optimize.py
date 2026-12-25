@@ -296,8 +296,8 @@ def _bake_channel(
         import numpy as np
 
         px = np.array(img.pixels[:], dtype=np.float32).reshape(-1, 4)
-        # Keep AO subtle and realistic [0.48, 1.0] so metallic/glossy PBR never turns pitch black
-        px[:, :3] = 0.48 + 0.52 * np.clip(px[:, :3], 0.0, 1.0)
+        # Keep AO subtle and realistic [0.52, 1.0] so metallic/glossy PBR stays gleaming & bright
+        px[:, :3] = 0.52 + 0.48 * np.clip(px[:, :3], 0.0, 1.0)
         img.pixels.foreach_set(px.ravel())
 
     img.filepath_raw = str(out_path)
@@ -420,6 +420,7 @@ def build_pbr_material(
         tex_n.image.pack()
         nmap = nt.nodes.new("ShaderNodeNormalMap")
         nmap.location = (0, -420)
+        nmap.inputs["Strength"].default_value = 0.85
         nt.links.new(tex_n.outputs["Color"], nmap.inputs["Color"])
         nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
 
@@ -558,8 +559,10 @@ def render_multiview_previews(obj: bpy.types.Object, preview_dir: Path, res: int
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
-    scene.cycles.samples = 16
+    scene.cycles.samples = 32
     scene.cycles.use_denoising = False
+    scene.cycles.sample_clamp_indirect = 3.0
+    scene.cycles.sample_clamp_direct = 8.0
     scene.render.resolution_x = res
     scene.render.resolution_y = res
     scene.render.film_transparent = False
@@ -755,8 +758,40 @@ def main():
             baked_maps["metallic"] = {"path": str(p_m), "resolution": [bake_res, bake_res], "provenance": "baked_from_highres_blender_cycles"}
 
     if bake_normal:
-        p_n = _bake_channel(high_obj, low_obj, "NORMAL", bake_res, tex_dir / "normal.png", colorspace="Non-Color", cage_extrusion=cage_ext, max_ray_distance=ray_dist, selected_to_active=True)
-        baked_maps["normal"] = {"path": str(p_n), "resolution": [bake_res, bake_res], "provenance": "baked_tangent_normal_mikktspace_sanitized"}
+        # Volume-preserving Taubin micro-smoothing on a temporary copy of high_obj strips sub-millimeter
+        # voxel staircasing from the baked normal map so glossy/metallic paint renders liquid-smooth!
+        smooth_hi = high_obj.copy()
+        smooth_hi.data = high_obj.data.copy()
+        smooth_hi.name = f"{stem}_HighRes_TaubinBake"
+        bpy.context.collection.objects.link(smooth_hi)
+        bpy.ops.object.select_all(action="DESELECT")
+        smooth_hi.select_set(True)
+        bpy.context.view_layer.objects.active = smooth_hi
+        for m_name, m_fac in (("TaubinShrink", 0.35), ("TaubinInflate", -0.36), ("TaubinShrink2", 0.30), ("TaubinInflate2", -0.31)):
+            sm = smooth_hi.modifiers.new(name=m_name, type="SMOOTH")
+            sm.factor = m_fac
+            sm.iterations = 1
+            bpy.ops.object.modifier_apply(modifier=sm.name)
+        apply_smooth_auto_normals(smooth_hi, angle_deg=38.0)
+        high_obj.hide_viewport = True
+        high_obj.hide_render = True
+        try:
+            p_n = _bake_channel(
+                smooth_hi,
+                low_obj,
+                "NORMAL",
+                bake_res,
+                tex_dir / "normal.png",
+                colorspace="Non-Color",
+                cage_extrusion=cage_ext,
+                max_ray_distance=ray_dist,
+                selected_to_active=True,
+            )
+            baked_maps["normal"] = {"path": str(p_n), "resolution": [bake_res, bake_res], "provenance": "baked_tangent_normal_taubin_mikktspace_sanitized"}
+        finally:
+            bpy.data.objects.remove(smooth_hi, do_unlink=True)
+            high_obj.hide_viewport = False
+            high_obj.hide_render = False
 
     if bake_ao:
         # Clean single-shell self-AO on low_obj (prevents double-walled interior raycast blackening!)

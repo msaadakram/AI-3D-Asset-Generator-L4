@@ -61,6 +61,8 @@ lo_npz = np.load(req["low_npz"])
 out_dir = Path(req["tex_dir"])
 out_dir.mkdir(parents=True, exist_ok=True)
 res = int(req["resolution"])
+# 2x supersampled anti-aliasing (4x SSAA, capped at 4096) for crisp UV edges & zero aliasing
+render_res = min(4096, res * 2) if res <= 2048 else res
 
 hi = trimesh.load(str(hi_path), force="mesh", process=False)
 mat = getattr(getattr(hi, "visual", None), "material", None)
@@ -81,14 +83,14 @@ lo_v = torch.tensor(lo_npz["verts"].astype(np.float32), device=device)
 lo_f = torch.tensor(lo_npz["faces"].astype(np.int32), device=device)
 lo_uv = torch.tensor(lo_npz["uvs"].astype(np.float32), device=device)
 
-# Rasterize low_mesh in its clean xatlas UV space: v=1 -> top row (y_ndc=-1), v=0 -> bottom row (y_ndc=+1)
+# Rasterize low_mesh in its padded xatlas UV space at render_res (4x SSAA when res <= 2048)
 glctx = nvdr.RasterizeCudaContext()
 x_ndc = lo_uv[:, 0] * 2.0 - 1.0
 y_ndc = (1.0 - lo_uv[:, 1]) * 2.0 - 1.0
 uv_clip = torch.stack([x_ndc, y_ndc, torch.zeros_like(x_ndc), torch.ones_like(x_ndc)], dim=-1)[None].contiguous()
-rast, _ = nvdr.rasterize(glctx, uv_clip, lo_f, resolution=[res, res])
+rast, _ = nvdr.rasterize(glctx, uv_clip, lo_f, resolution=[render_res, render_res])
 pos_img, _ = nvdr.interpolate(lo_v[None].contiguous(), rast, lo_f)
-mask = (rast[0, :, :, 3] > 0)  # [H, W]
+mask = (rast[0, :, :, 3] > 0)
 valid_idx = mask.flatten().nonzero(as_tuple=False).flatten()
 valid_pos = pos_img[0].reshape(-1, 3)[valid_idx].contiguous()
 
@@ -100,17 +102,15 @@ chunk = 262144
 for s in range(0, n_pts, chunk):
     e = min(s + chunk, n_pts)
     _, fid, bary = bvh.unsigned_distance(valid_pos[s:e], return_uvw=True)
-    tri_uv = hi_uv_t[hi_f[fid.long()]]  # [C, 3, 2]
+    tri_uv = hi_uv_t[hi_f[fid.long()]]
     sampled_hi_uv[s:e] = (tri_uv * bary.unsqueeze(-1)).sum(dim=1)
 
-# Bilinear sample highres textures at (u_hi, 1 - v_hi) matching OpenGL/trimesh convention
 sample_grid = torch.stack([sampled_hi_uv[:, 0] * 2.0 - 1.0, (1.0 - sampled_hi_uv[:, 1]) * 2.0 - 1.0], dim=-1).view(1, 1, -1, 2)
 
-def dilate_gutter(img_hwc: torch.Tensor, valid_hw: torch.Tensor, iters: int = 20) -> torch.Tensor:
+def dilate_gutter(img_hwc: torch.Tensor, valid_hw: torch.Tensor, iters: int = 32) -> torch.Tensor:
     """Iterative GPU flood-fill dilation so UV seam mipmaps never bleed black background."""
-    # img_hwc: [H, W, C] float32, valid_hw: [H, W] bool
-    x = img_hwc.permute(2, 0, 1).unsqueeze(0).contiguous()  # [1, C, H, W]
-    m = valid_hw.float().unsqueeze(0).unsqueeze(0).contiguous()  # [1, 1, H, W]
+    x = img_hwc.permute(2, 0, 1).unsqueeze(0).contiguous()
+    m = valid_hw.float().unsqueeze(0).unsqueeze(0).contiguous()
     x = x * m
     kernel = torch.ones((1, 1, 3, 3), dtype=torch.float32, device=device)
     for _ in range(iters):
@@ -127,11 +127,14 @@ def dilate_gutter(img_hwc: torch.Tensor, valid_hw: torch.Tensor, iters: int = 20
 def transfer_pil_rgb(pil_img: Image.Image) -> np.ndarray:
     arr = np.asarray(pil_img.convert("RGB"), dtype=np.float32) / 255.0
     src_t = torch.tensor(arr, dtype=torch.float32, device=device).permute(2, 0, 1).unsqueeze(0).contiguous()
-    vals = F.grid_sample(src_t, sample_grid, mode="bilinear", align_corners=False, padding_mode="border")[0, :, 0].T  # [N, 3]
-    canvas = torch.zeros((res * res, 3), dtype=torch.float32, device=device)
+    vals = F.grid_sample(src_t, sample_grid, mode="bilinear", align_corners=False, padding_mode="border")[0, :, 0].T
+    canvas = torch.zeros((render_res * render_res, 3), dtype=torch.float32, device=device)
     canvas[valid_idx] = vals
-    filled = dilate_gutter(canvas.view(res, res, 3), mask, iters=24)
-    return (filled.clamp(0.0, 1.0).cpu().numpy() * 255.0 + 0.5).astype(np.uint8)
+    filled = dilate_gutter(canvas.view(render_res, render_res, 3), mask, iters=32 if render_res >= 4096 else 24)
+    arr_out = (filled.clamp(0.0, 1.0).cpu().numpy() * 255.0 + 0.5).astype(np.uint8)
+    if render_res != res:
+        arr_out = np.asarray(Image.fromarray(arr_out, mode="RGB").resize((res, res), Image.Resampling.LANCZOS), dtype=np.uint8)
+    return arr_out
 
 result = {}
 bc_arr = transfer_pil_rgb(bc_img)
@@ -179,13 +182,26 @@ def _prepare_xatlas_and_gpu_transfer(
 
         simp = pyfqmr.Simplify()
         simp.setMesh(np.asarray(welded.vertices, dtype=np.float64), np.asarray(welded.faces, dtype=np.int32))
-        simp.simplify_mesh(target_count=int(target_triangles), aggressiveness=5, preserve_border=False, verbose=0)
+        # aggressiveness=4 preserves circular wheel silhouettes & sharp panel curvature cleanly
+        simp.simplify_mesh(target_count=int(target_triangles), aggressiveness=4, preserve_border=False, verbose=0)
         sv, sf, _ = simp.getMesh()
         if len(sf) < 12:
             return None, {}
 
-        # Clean contiguous xatlas UV parameterization (far superior to Blender smart_project confetti!)
-        vmapping, indices, uvs = xatlas.parametrize(sv.astype(np.float32), sf.astype(np.uint32))
+        # Production xatlas UV packing: exact pixel resolution, 4-8px padding (prevents mipmap seam bleed!), crease-aware charts
+        atlas = xatlas.Atlas()
+        atlas.add_mesh(sv.astype(np.float32), sf.astype(np.uint32))
+        co = xatlas.ChartOptions()
+        co.normal_deviation_weight = 2.5
+        co.normal_seam_weight = 4.0
+        co.fix_winding = True
+        po = xatlas.PackOptions()
+        po.resolution = int(bake_res)
+        po.padding = max(4, int(bake_res) // 512)
+        po.bilinear = True
+        po.blockAlign = True
+        atlas.generate(chart_options=co, pack_options=po)
+        vmapping, indices, uvs = atlas[0]
         uv_verts = sv[vmapping].astype(np.float32)
         uv_faces = indices.astype(np.int32)
         uvs = np.clip(uvs.astype(np.float32), 0.0, 1.0)
