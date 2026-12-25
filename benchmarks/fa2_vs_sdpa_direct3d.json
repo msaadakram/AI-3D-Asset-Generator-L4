@@ -1,0 +1,27 @@
+{
+  "backend": "flash_attn_2",
+  "flash_attn_version": "2.8.4",
+  "stages": {
+    "stage_512": {
+      "tokens": 10140,
+      "step_time_s": 1.151,
+      "peak_vram_mib": 4670.0,
+      "max_gpu_util_pct": 99.0,
+      "vram_after_offload_mib": 32.8
+    },
+    "stage_1024": {
+      "tokens": 45460,
+      "step_time_s": 5.375,
+      "peak_vram_mib": 8802.0,
+      "max_gpu_util_pct": 100.0,
+      "vram_after_offload_mib": 32.8
+    },
+    "stage_1536": {
+      "tokens": 105656,
+      "step_time_s": 16.473,
+      "peak_vram_mib": 14244.0,
+      "max_gpu_util_pct": 100.0,
+      "vram_after_offload_mib": 32.8
+    }
+  }
+}

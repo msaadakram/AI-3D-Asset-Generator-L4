@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Large model checkpoints, cloned upstream repos, local logs & raw outputs
+cache/
+third_party/
+logs/
+outputs/
+wheels/
+
+# Secrets & environment
+.env
+.env.*
+*.token
+*.pem
+*.key

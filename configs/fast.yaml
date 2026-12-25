@@ -1,0 +1,59 @@
+profile: fast
+description: "Fast L4 profile: 512 mesh resolution, 1024 native texture atlas, aggressive throughput with full PBR."
+
+geometry:
+  mesh_resolution: 512
+  vecshape_steps: 30
+  vecshape_guidance_scale: 5.0
+  vecshape_num_latents: 2048
+  direct3d_steps:
+    512: 20
+  direct3d_guidance_scale:
+    512: 5.0
+  time_shift: 1.0
+  max_tokens: 120000
+  target_highres_faces: 300000
+  use_qwen_normal_enhance: false
+  stage_wise_offload: true
+
+texture:
+  native_voxel_resolution: 1024
+  target_texture_resolution: 1024
+  native_atlas_resolution: 1024
+  texture_format: png
+  completion_steps: 25
+  decimation_target: 150000
+  use_depth_prefilter: true
+  remove_floaters: true
+  refine_visible_texture: false
+  gutter_padding: true
+  bake_chunk_size: 262144
+  upscale_texture: false
+  upscale_factor: 1
+
+memory:
+  optimization_level: enabled
+  cpu_offload: auto
+  low_vram: true
+  subprocess_isolation: true
+  min_vram_headroom_gb: 2.5
+  max_oom_retries: 3
+  allow_quality_reduction_on_oom: false
+
+inference:
+  precision: bf16
+  enable_tf32: true
+  attention_backend: auto
+  torch_compile: false
+  cuda_graphs: false
+
+optimization:
+  enable_blender: true
+  default_asset_type: prop
+  target_triangles: null
+  generate_lods: false
+  generate_collision: false
+  unity_compatible: true
+  output_format: glb
+  bake_normal_map: true
+  bake_ao_map: true

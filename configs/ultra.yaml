@@ -1,0 +1,63 @@
+profile: ultra
+description: "Maximum-quality L4 profile: 1536 mesh resolution (stage-offloaded), 4096 native PBR atlas, aggressive VRAM management."
+
+geometry:
+  mesh_resolution: 1536
+  vecshape_steps: 50
+  vecshape_guidance_scale: 5.0
+  vecshape_num_latents: 4096
+  direct3d_steps:
+    512: 25
+    1024: 25
+    1536: 25
+  direct3d_guidance_scale:
+    512: 5.0
+    1024: 5.0
+    1536: 5.0
+  time_shift: 1.0
+  max_tokens: 180000
+  target_highres_faces: 1000000
+  use_qwen_normal_enhance: false
+  stage_wise_offload: true
+
+texture:
+  native_voxel_resolution: 1024
+  target_texture_resolution: 4096
+  native_atlas_resolution: 4096
+  texture_format: png
+  completion_steps: 25
+  decimation_target: 500000
+  use_depth_prefilter: true
+  remove_floaters: true
+  refine_visible_texture: false
+  gutter_padding: true
+  bake_chunk_size: 131072
+  upscale_texture: false
+  upscale_factor: 1
+
+memory:
+  optimization_level: aggressive
+  cpu_offload: auto
+  low_vram: true
+  subprocess_isolation: true
+  min_vram_headroom_gb: 3.0
+  max_oom_retries: 4
+  allow_quality_reduction_on_oom: false
+
+inference:
+  precision: bf16
+  enable_tf32: true
+  attention_backend: auto
+  torch_compile: false
+  cuda_graphs: false
+
+optimization:
+  enable_blender: true
+  default_asset_type: character
+  target_triangles: null
+  generate_lods: true
+  generate_collision: true
+  unity_compatible: true
+  output_format: glb
+  bake_normal_map: true
+  bake_ao_map: true

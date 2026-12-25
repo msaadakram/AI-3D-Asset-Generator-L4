@@ -1,0 +1,11 @@
+run_id,run_kind,profile,asset_name,mesh_gen_time_s,material_gen_time_s,completion_and_bake_time_s,blender_bake_time_s,blender_opt_time_s,model_load_time_s,total_time_s,peak_vram_mib,avg_gpu_util_pct,max_gpu_temp_c,avg_gpu_power_w,peak_ram_gib,output_file_mb,vertex_count,triangle_count,native_texture_resolution,valid
+character_balanced_cold,cold_start,balanced,pumpkin_wizard_character,0.0,167.743,287.345,9.294,28.037,0.696,514.787,19564.0,23.95,70.0,39.96,30.67,1.097,20849,14974,2048,True
+character_fast_1k,warm_cache,fast,character_fast_1k,0.0,165.111,147.672,13.15,24.71,0.736,365.627,19564.0,23.4,69.0,38.78,34.87,4.907,13028,9985,1024,True
+character_balanced_warm_2k,warm_start,balanced,character_balanced_warm_2k,0.0,166.57,174.288,42.304,63.741,1.073,434.411,19564.0,20.45,67.0,37.69,30.47,14.464,20206,14978,2048,True
+character_ultra_4k,warm_cache,ultra,character_ultra_4k,0.0,167.803,242.728,44.436,76.899,0.681,539.841,20713.0,15.6,83.0,37.27,26.36,14.546,25462,17975,4096,True
+e2e_stylized_vehicle,end_to_end_full,fast,stylized_vehicle,87.524,172.863,214.167,13.354,25.165,3.068,533.877,19877.0,36.77,85.0,48.1,29.94,4.856,8272,4997,1024,True
+e2e_medieval_watchtower,end_to_end_full,fast,medieval_watchtower,84.477,172.683,153.648,14.837,26.222,8.083,459.047,19564.0,34.13,86.0,46.84,28.86,3.845,4205,2999,1024,True
+e2e_bonsai_tree,end_to_end_full,fast,bonsai_tree,95.051,173.318,165.086,7.89,23.65,15.022,477.965,20463.0,32.63,85.0,46.28,28.43,6.082,96989,54178,1024,True
+e2e_traffic_obstacle,end_to_end_full,fast,traffic_obstacle,94.467,177.754,123.075,15.147,26.204,23.253,444.196,19564.0,26.93,83.0,44.1,31.25,3.48,1702,1198,1024,True
+e2e_metalwork_candle_jar,end_to_end_full,balanced,metalwork_candle_jar,184.044,178.673,316.664,60.59,82.376,27.637,794.384,22523.0,42.53,86.0,50.16,28.55,4.329,1008,1474,2048,True
+commercial_safe_mode,commercial_safe,fast,commercial_safe_test,0.0,3.706,102.303,13.705,22.84,0.658,150.417,22515.0,29.25,81.0,45.59,16.18,3.904,3687,1985,1024,True
